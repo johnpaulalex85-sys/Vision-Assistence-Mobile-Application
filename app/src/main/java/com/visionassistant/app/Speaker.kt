@@ -9,17 +9,22 @@ import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 class Speaker(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences("vision_prefs", Context.MODE_PRIVATE)
     private val main = Handler(Looper.getMainLooper())
-    private val pending = ArrayList<Pair<String, Boolean>>()
+    private val pending = ArrayList<Triple<String, Boolean, (() -> Unit)?>>()
     private val callbacks = ConcurrentHashMap<String, () -> Unit>()
     @Volatile private var ready = false
+    @Volatile var speechRate: Float = prefs.getFloat(KEY_SPEECH_RATE, DEFAULT_RATE).coerceIn(MIN_RATE, MAX_RATE)
+        private set
+    @Volatile var lastSpoken: String = ""
+        private set
     private lateinit var tts: TextToSpeech
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts.language = Locale.getDefault()
-                tts.setSpeechRate(1.1f)
+                tts.setSpeechRate(speechRate)
                 tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) {}
                     override fun onDone(id: String?) { finish(id) }
@@ -29,9 +34,16 @@ class Speaker(context: Context) {
                 })
                 ready = true
                 synchronized(pending) {
-                    pending.forEach { speak(it.first, it.second) }
+                    pending.forEach { speak(it.first, it.second, onDone = it.third) }
                     pending.clear()
                 }
+            } else {
+                val dropped = synchronized(pending) {
+                    val copy = pending.toList()
+                    pending.clear()
+                    copy
+                }
+                dropped.forEach { (_, _, cb) -> cb?.let { main.post(it) } }
             }
         }
     }
@@ -41,9 +53,15 @@ class Speaker(context: Context) {
     }
 
     /** interrupt = true cuts off whatever is being said. onDone runs on the main thread. */
-    fun speak(text: String, interrupt: Boolean = false, onDone: (() -> Unit)? = null) {
+    fun speak(
+        text: String,
+        interrupt: Boolean = false,
+        remember: Boolean = true,
+        onDone: (() -> Unit)? = null
+    ) {
+        if (remember && text.isNotBlank()) lastSpoken = text
         if (!ready) {
-            synchronized(pending) { pending.add(text to interrupt) }
+            synchronized(pending) { pending.add(Triple(text, interrupt, onDone)) }
             return
         }
         val id = "va-${System.nanoTime()}"
@@ -54,12 +72,44 @@ class Speaker(context: Context) {
     /** Hazard alerts: urgent ones interrupt, normal ones are dropped if speech is busy (no stale queue). */
     fun alert(text: String, urgent: Boolean) {
         if (!ready) return
-        if (urgent) speak(text, true) else if (!tts.isSpeaking) speak(text, false)
+        if (urgent) speak(text, interrupt = true, remember = true)
+        else if (!tts.isSpeaking) speak(text, interrupt = false, remember = true)
     }
 
-    fun stop() { if (ready) tts.stop() }
+    fun adjustRate(delta: Float): Float {
+        speechRate = (speechRate + delta).coerceIn(MIN_RATE, MAX_RATE)
+        prefs.edit().putFloat(KEY_SPEECH_RATE, speechRate).apply()
+        if (ready) tts.setSpeechRate(speechRate)
+        return speechRate
+    }
+
+    fun resetRate(): Float {
+        speechRate = DEFAULT_RATE
+        prefs.edit().putFloat(KEY_SPEECH_RATE, speechRate).apply()
+        if (ready) tts.setSpeechRate(speechRate)
+        return speechRate
+    }
+
+    fun repeatLast(onEmpty: String = "Nothing has been spoken yet.") {
+        val msg = lastSpoken.ifBlank { onEmpty }
+        speak(msg, interrupt = true, remember = false)
+    }
+
+    fun stop() {
+        synchronized(pending) { pending.clear() }
+        callbacks.clear()
+        if (ready) tts.stop()
+    }
 
     fun shutdown() {
+        callbacks.clear()
         if (::tts.isInitialized) { tts.stop(); tts.shutdown() }
+    }
+
+    companion object {
+        private const val KEY_SPEECH_RATE = "speech_rate"
+        private const val DEFAULT_RATE = 1.1f
+        private const val MIN_RATE = 0.75f
+        private const val MAX_RATE = 1.85f
     }
 }

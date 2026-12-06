@@ -31,6 +31,28 @@ class WallDetector(
     private var confirmed = false
     private var last: WallResult? = null
 
+    /** Fast 16x16 grid average luminance (0..255) for low-light and covered-lens checks. */
+    fun estimateLuma(frame: Bitmap): Float {
+        val cols = 16
+        val rows = 16
+        val stepX = max(1, frame.width / cols)
+        val stepY = max(1, frame.height / rows)
+        var sum = 0.0
+        var count = 0
+        var y = stepY / 2
+        while (y < frame.height) {
+            var x = stepX / 2
+            while (x < frame.width) {
+                val p = frame.getPixel(x, y)
+                sum += (77 * ((p shr 16) and 0xFF) + 150 * ((p shr 8) and 0xFF) + 29 * (p and 0xFF)) / 256.0
+                count++
+                x += stepX
+            }
+            y += stepY
+        }
+        return if (count > 0) (sum / count).toFloat() else 128f
+    }
+
     fun detect(frame: Bitmap, others: List<Detection>): WallResult? {
         val raw = analyse(frame, others)
         if (raw != null) {

@@ -14,7 +14,7 @@ import java.util.Locale
 class VoiceController(
     private val context: Context,
     private val onText: (String) -> Unit,
-    private val onError: (String) -> Unit
+    private val onError: (String, Int) -> Unit
 ) {
     private var recognizer: SpeechRecognizer? = null
     @Volatile var listening = false
@@ -32,16 +32,24 @@ class VoiceController(
         override fun onEvent(eventType: Int, params: Bundle?) {}
         override fun onError(error: Int) {
             listening = false
-            when (error) {
-                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> onError("I did not hear anything")
-                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> onError("Microphone permission is needed for voice commands")
-                else -> onError("Voice recognition problem. Please try again")
+            val msg = when (error) {
+                SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                    "I didn't catch that. Say help for commands."
+                SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                    "Microphone permission is needed for voice commands."
+                else ->
+                    "Voice recognition problem. Please try again."
             }
+            onError(msg, error)
         }
         override fun onResults(results: Bundle?) {
             listening = false
             val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-            if (list.isNullOrEmpty()) onError("I did not catch that") else onText(list[0])
+            if (list.isNullOrEmpty()) {
+                onError("I didn't catch that. Say help for commands.", SpeechRecognizer.ERROR_NO_MATCH)
+            } else {
+                onText(list[0])
+            }
         }
     }
 
@@ -49,7 +57,10 @@ class VoiceController(
 
     fun listen() {
         if (listening) return
-        if (!available()) { onError("Speech recognition is not available on this phone"); return }
+        if (!available()) {
+            onError("Speech recognition is not available on this phone.", -1)
+            return
+        }
         val r = recognizer ?: SpeechRecognizer.createSpeechRecognizer(context).also {
             it.setRecognitionListener(listener); recognizer = it
         }
@@ -63,5 +74,15 @@ class VoiceController(
         r.startListening(intent)
     }
 
-    fun destroy() { recognizer?.destroy(); recognizer = null; listening = false }
+    fun stop() {
+        if (!listening) return
+        listening = false
+        try { recognizer?.cancel() } catch (_: Exception) {}
+    }
+
+    fun destroy() {
+        try { recognizer?.destroy() } catch (_: Exception) {}
+        recognizer = null
+        listening = false
+    }
 }

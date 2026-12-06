@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Vision Assistant</string>
+
+    <!-- Tool lifecycle & repeat -->
+    <string name="tool_camera_not_ready">The camera is not ready yet.</string>
+    <string name="tool_selected">Selected tool: %1$s. Double tap with two fingers to run.</string>
+    <string name="tool_name_barcode">Barcode and Q R</string>
+    <string name="tool_name_colour">Colour namer</string>
+    <string name="tool_name_label">Label reader</string>
+    <string name="tool_name_currency">Currency</string>
+
+    <!-- Barcode & QR -->
+    <string name="barcode_scanning">Scanning for barcode or Q R code.</string>
+    <string name="barcode_link">Link to %1$s.</string>
+    <string name="barcode_payment">Payment Q R code.</string>
+    <string name="barcode_payment_to">Payment Q R code. Pays %1$s.</string>
+    <string name="barcode_product">Product barcode: %1$s.</string>
+    <string name="barcode_product_named">%1$s. Product barcode: %2$s.</string>
+    <string name="barcode_qr_text">Q R code: %1$s.</string>
+    <string name="barcode_other">Code: %1$s.</string>
+    <string name="barcode_not_found">I can\'t see a code. Move the phone slowly closer.</string>
+
+    <!-- Colour naming -->
+    <string name="colour_checking">Checking colour.</string>
+    <string name="colour_result">It looks like %1$s.</string>
+    <string name="colour_too_dark">Too dark to tell the colour clearly. Turn on a light or move to a brighter place.</string>
+    <string name="colour_torch_on">Low light. Turning on flashlight to check colour.</string>
+
+    <!-- Label reading -->
+    <string name="label_reading">Reading label.</string>
+    <string name="label_expiry">Expiry: %1$s.</string>
+    <string name="label_mfg">Manufacturing: %1$s.</string>
+    <string name="label_batch">Batch: %1$s.</string>
+    <string name="label_mrp">M R P: %1$s.</string>
+    <string name="label_no_date">No expiry or manufacturing date found.</string>
+    <string name="label_disclaimer">Reading may contain mistakes. Please confirm with someone you trust.</string>
+
+    <!-- Currency recognition -->
+    <string name="currency_checking">Checking currency note.</string>
+    <string name="currency_not_installed">Currency recognition is not installed.</string>
+    <string name="currency_result">I think it is a %1$s rupee note.</string>
+    <string name="currency_unclear">I can\'t tell. Hold the note flat, closer to the camera, in good light.</string>
+</resources>

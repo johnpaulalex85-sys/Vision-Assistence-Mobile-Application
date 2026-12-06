@@ -1,291 +1,217 @@
 package com.visionassistant.app
 
 import android.Manifest
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.ServiceConnection
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.Matrix
+import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
-import android.os.VibrationEffect
-import android.os.Vibrator
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
 import android.view.KeyEvent
+import android.view.View
 import android.widget.Button
+import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.ImageAnalysis
-import androidx.camera.core.ImageProxy
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
-import java.util.Locale
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : AppCompatActivity() {
+
     private lateinit var previewView: PreviewView
     private lateinit var overlay: OverlayView
+    private lateinit var introOverlay: IntroOverlayView
+    private lateinit var gestureSurface: GestureSurfaceView
     private lateinit var status: TextView
+    private lateinit var helperPanel: LinearLayout
+    private lateinit var btnToggleHelpers: Button
     private lateinit var btnAlerts: Button
+    private lateinit var btnPractice: Button
 
-    private var detector: Detector? = null
-    private val walls = WallDetector()
-    private val engine = HazardEngine()
-    private lateinit var speaker: Speaker
-    private lateinit var textReader: TextReader
-    private lateinit var faces: FaceRecognizer
-    private lateinit var voice: VoiceController
-    private lateinit var analysisExecutor: ExecutorService
-    private lateinit var bgExecutor: ExecutorService
+    private var service: VisionService? = null
+    private var bound = false
 
-    @Volatile private var latestFrame: Bitmap? = null
-    @Volatile private var latestDets: List<Detection> = emptyList()
-    @Volatile private var latestWall: WallResult? = null
-    @Volatile private var alertsOn = true
-    @Volatile private var awaitingName = false
-    @Volatile private var quietUntil = 0L
-
-    private val faceBusy = AtomicBoolean(false)
-    private var lastFaceRun = 0L
-    private val faceSpoken = HashMap<String, Long>()
-    private var lastFrameMs = 0L
-    private var fps = 0f
+    private val main = Handler(Looper.getMainLooper())
+    private var lastVolUpMs = 0L
+    private var lastVolDownMs = 0L
+    private var pendingVolUp: Runnable? = null
+    private var pendingVolDown: Runnable? = null
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        if (has(Manifest.permission.CAMERA)) startCamera() else status.text = "Camera permission is required."
+        if (has(Manifest.permission.CAMERA)) {
+            startAndBindVisionService()
+        } else {
+            status.text = "Camera permission is required."
+        }
     }
 
     private fun has(p: String) = ContextCompat.checkSelfPermission(this, p) == PackageManager.PERMISSION_GRANTED
 
+    private val connection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            val s = (binder as? VisionService.LocalBinder)?.service() ?: return
+            service = s
+            bound = true
+            s.onUiUpdate = { state -> renderUi(state) }
+            s.attachPreview(previewView)
+            if (has(Manifest.permission.CAMERA)) s.ensureCameraStarted()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            service = null
+            bound = false
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+
         previewView = findViewById(R.id.previewView)
         previewView.scaleType = PreviewView.ScaleType.FILL_CENTER
         overlay = findViewById(R.id.overlay)
+        introOverlay = findViewById(R.id.introOverlay)
+        gestureSurface = findViewById(R.id.gestureSurface)
         status = findViewById(R.id.status)
+        helperPanel = findViewById(R.id.helperPanel)
+        btnToggleHelpers = findViewById(R.id.btnToggleHelpers)
         btnAlerts = findViewById(R.id.btnAlerts)
+        btnPractice = findViewById(R.id.btnPractice)
 
-        analysisExecutor = Executors.newSingleThreadExecutor()
-        bgExecutor = Executors.newSingleThreadExecutor()
-        speaker = Speaker(this)
-        textReader = TextReader()
-        faces = FaceRecognizer(this, bgExecutor)
-        voice = VoiceController(this, onText = { handleCommand(it) }, onError = { say(it) })
+        gestureSurface.onTouchStart = { service?.stopIntroIfPlaying() }
+        gestureSurface.onAction = { action -> service?.performAction(action) }
 
-        findViewById<Button>(R.id.btnListen).setOnClickListener { listen() }
-        findViewById<Button>(R.id.btnRead).setOnClickListener { readText() }
-        findViewById<Button>(R.id.btnDescribe).setOnClickListener { describe() }
-        findViewById<Button>(R.id.btnWho).setOnClickListener { identifyFaces() }
-        findViewById<Button>(R.id.btnRemember).setOnClickListener { startRemember() }
-        btnAlerts.setOnClickListener { setAlerts(!alertsOn) }
+        btnToggleHelpers.setOnClickListener {
+            service?.stopIntroIfPlaying()
+            val show = helperPanel.visibility != View.VISIBLE
+            helperPanel.visibility = if (show) View.VISIBLE else View.GONE
+            btnToggleHelpers.text = if (show) "Hide" else "Buttons"
+        }
 
-        detector = try { Detector(this) } catch (e: Exception) { null }
-        if (detector == null) {
-            status.text = "Model missing: put yolov8n.tflite in app/src/main/assets"
-            say("The detection model is missing.")
+        findViewById<Button>(R.id.btnListen).setOnClickListener { service?.performAction(GestureAction.LISTEN) }
+        findViewById<Button>(R.id.btnRead).setOnClickListener { service?.performAction(GestureAction.READ_TEXT) }
+        findViewById<Button>(R.id.btnDescribe).setOnClickListener { service?.performAction(GestureAction.DESCRIBE) }
+        findViewById<Button>(R.id.btnWho).setOnClickListener { service?.performAction(GestureAction.WHO_IS_THIS) }
+        findViewById<Button>(R.id.btnRemember).setOnClickListener { service?.performAction(GestureAction.REMEMBER_FACE) }
+        btnAlerts.setOnClickListener { service?.performAction(GestureAction.TOGGLE_ALERTS) }
+        btnPractice.setOnClickListener { service?.performAction(GestureAction.TOGGLE_PRACTICE) }
+        findViewById<Button>(R.id.btnHelp).setOnClickListener { service?.performAction(GestureAction.HELP) }
+        findViewById<Button>(R.id.btnBarcode).setOnClickListener { service?.performAction(GestureAction.SCAN_BARCODE) }
+        findViewById<Button>(R.id.btnColour).setOnClickListener { service?.performAction(GestureAction.IDENTIFY_COLOUR) }
+        findViewById<Button>(R.id.btnLabel).setOnClickListener { service?.performAction(GestureAction.READ_LABEL) }
+        findViewById<Button>(R.id.btnCurrency).setOnClickListener { service?.performAction(GestureAction.IDENTIFY_CURRENCY) }
+
+        val needed = buildList {
+            if (!has(Manifest.permission.CAMERA)) add(Manifest.permission.CAMERA)
+            if (!has(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !has(Manifest.permission.POST_NOTIFICATIONS)) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (needed.isEmpty()) {
+            startAndBindVisionService()
         } else {
-            say("Vision Assistant ready. Say help to hear the commands.")
-        }
-
-        val needed = arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO).filter { !has(it) }
-        if (needed.isEmpty()) startCamera() else permissions.launch(needed.toTypedArray())
-    }
-
-    // ---------------------------------------------------------------- camera
-
-    private fun startCamera() {
-        val future = ProcessCameraProvider.getInstance(this)
-        future.addListener({
-            val provider = future.get()
-            val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
-            val analysis = ImageAnalysis.Builder()
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-                .build()
-            analysis.setAnalyzer(analysisExecutor) { analyze(it) }
-            provider.unbindAll()
-            provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-            status.text = "Scanning..."
-        }, ContextCompat.getMainExecutor(this))
-    }
-
-    private fun analyze(image: ImageProxy) {
-        try {
-            val det = detector ?: return
-            val raw = image.toBitmap()
-            val rot = image.imageInfo.rotationDegrees
-            val frame = if (rot == 0) raw else {
-                val m = Matrix().apply { postRotate(rot.toFloat()) }
-                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, m, true)
-            }
-
-            val dets = det.detect(frame)
-            val wall = walls.detect(frame, dets)
-            latestFrame = frame; latestDets = dets; latestWall = wall
-
-            val now = SystemClock.elapsedRealtime()
-            if (alertsOn && !voice.listening && !awaitingName) {
-                val alert = engine.evaluate(dets, now) ?: wall?.let { engine.evaluateWall(it, now) }
-                if (alert != null && (alert.urgent || now >= quietUntil)) {
-                    speaker.alert(alert.message, alert.urgent)
-                    if (alert.urgent) vibrate()
-                }
-                maybeIdentifyFaces(frame, dets, now)
-            }
-
-            if (lastFrameMs != 0L) {
-                val inst = 1000f / (now - lastFrameMs).coerceAtLeast(1)
-                fps = if (fps == 0f) inst else fps * 0.9f + inst * 0.1f
-            }
-            lastFrameMs = now
-            val shown = if (wall != null) dets + Detection("wall", 0.9f, wall.x1, wall.y1, wall.x2, wall.y2) else dets
-            overlay.update(shown, frame.width, frame.height)
-            runOnUiThread { status.text = "${dets.size} objects${if (wall != null) " + wall" else ""}  |  ${"%.1f".format(fps)} FPS" }
-        } finally {
-            image.close()
+            permissions.launch(needed.toTypedArray())
         }
     }
 
-    // ---------------------------------------------------------------- features
-
-    private fun say(text: String) {
-        quietUntil = SystemClock.elapsedRealtime() + text.length * 65L + 1000
-        speaker.speak(text, interrupt = true)
+    private fun startAndBindVisionService() {
+        val intent = Intent(this, VisionService::class.java)
+        ContextCompat.startForegroundService(this, intent)
+        bindService(intent, connection, Context.BIND_AUTO_CREATE)
     }
 
-    private fun vibrate() {
-        val v = getSystemService(Vibrator::class.java) ?: return
-        v.vibrate(VibrationEffect.createOneShot(250, VibrationEffect.DEFAULT_AMPLITUDE))
-    }
-
-    private fun readText() {
-        val frame = latestFrame ?: return say("The camera is not ready yet.")
-        say("Reading.")
-        textReader.read(frame) { text ->
-            say(if (text.isBlank()) "I could not find any text. Move closer and hold steady." else text)
+    override fun onStart() {
+        super.onStart()
+        if (has(Manifest.permission.CAMERA) && !bound) {
+            bindService(Intent(this, VisionService::class.java), connection, Context.BIND_AUTO_CREATE)
+        } else {
+            service?.attachPreview(previewView)
         }
     }
 
-    private fun describe() {
-        if (latestFrame == null) return say("The camera is not ready yet.")
-        say(SceneDescriber.describe(latestDets, latestWall))
+    override fun onStop() {
+        service?.detachPreview()
+        super.onStop()
     }
 
-    private fun faceModelMissing(): Boolean {
-        if (faces.available) return false
-        say("Face recognition needs the mobilefacenet model file in the app assets.")
-        return true
-    }
-
-    private fun identifyFaces() {
-        if (faceModelMissing()) return
-        val frame = latestFrame ?: return say("The camera is not ready yet.")
-        faces.identify(frame) { results ->
-            if (results.isEmpty()) say("I do not see any face.") else say(
-                results.joinToString(", and ") { r ->
-                    val who = r.name ?: "an unknown person"
-                    if (r.zone == "ahead") "$who ahead" else "$who on your ${r.zone}"
-                }
-            )
+    override fun onDestroy() {
+        pendingVolUp?.let { main.removeCallbacks(it) }
+        pendingVolDown?.let { main.removeCallbacks(it) }
+        service?.onUiUpdate = null
+        if (bound) {
+            unbindService(connection)
+            bound = false
         }
+        super.onDestroy()
     }
 
-    private fun startRemember() {
-        if (faceModelMissing()) return
-        awaitingName = true
-        speaker.speak("Point the camera at the face. Say the name after the beep.", interrupt = true) { listen() }
+    private fun renderUi(state: UiState) {
+        overlay.update(state.detections, state.frameWidth, state.frameHeight, state.wallDanger)
+        introOverlay.showStep(state.introStep)
+        status.text = state.statusText
+        btnAlerts.text = if (state.alertsOn) "Alerts: ON" else "Alerts: PAUSED"
+        btnPractice.text = if (state.practiceMode) "Exit Prac" else "Practice"
     }
 
-    private fun rememberFace(name: String) {
-        val frame = latestFrame ?: return say("The camera is not ready yet.")
-        faces.register(name, frame) { say(it) }
-    }
-
-    private fun forgetFace(name: String) {
-        say(if (faces.delete(name)) "Forgot $name" else "I do not know anyone called ${name.trim()}")
-    }
-
-    private fun maybeIdentifyFaces(frame: Bitmap, dets: List<Detection>, now: Long) {
-        if (!faces.available || now - lastFaceRun < 3000 || faceBusy.get()) return
-        if (dets.none { it.label == "person" }) return
-        lastFaceRun = now
-        faceBusy.set(true)
-        faces.identify(frame) { results ->
-            faceBusy.set(false)
-            val t = SystemClock.elapsedRealtime()
-            val fresh = results.filter { it.name != null && t - (faceSpoken[it.name] ?: 0L) > 15000 }
-            if (fresh.isNotEmpty()) {
-                fresh.forEach { faceSpoken[it.name!!] = t }
-                speaker.alert(fresh.joinToString(", ") { r ->
-                    if (r.zone == "ahead") "${r.name} ahead" else "${r.name} on your ${r.zone}"
-                }, false)
-            }
-        }
-    }
-
-    private fun setAlerts(on: Boolean) {
-        alertsOn = on
-        btnAlerts.text = if (on) "Alerts: ON (tap to pause)" else "Alerts: PAUSED (tap to resume)"
-        say(if (on) "Alerts resumed." else "Alerts paused.")
-    }
-
-    private fun listen() {
-        speaker.stop()
-        status.text = "Listening..."
-        voice.listen()
-    }
-
-    private fun title(s: String) = s.trim().split(" ").joinToString(" ") { w ->
-        w.replaceFirstChar { it.uppercase() }
-    }
-
-    private fun handleCommand(raw: String) {
-        if (awaitingName) {
-            awaitingName = false
-            rememberFace(title(raw))
-            return
-        }
-        val t = raw.lowercase(Locale.ROOT).trim()
-        val remember = Regex("(?:remember|save|register|add)\\b.*?\\b(?:as|named|name is|is)\\s+(.+)").find(t)
-        val forget = Regex("(?:forget|delete|remove)\\s+(.+)").find(t)
-        when {
-            remember != null -> if (!faceModelMissing()) rememberFace(title(remember.groupValues[1]))
-            forget != null -> forgetFace(forget.groupValues[1])
-            "remember" in t && "face" in t -> startRemember()
-            "read" in t || "text" in t -> readText()
-            "describe" in t || "around" in t || "what do you see" in t || "surround" in t -> describe()
-            "who" in t || "recogni" in t -> identifyFaces()
-            "pause" in t || "mute" in t || "quiet" in t || ("stop" in t && "alert" in t) -> setAlerts(false)
-            "resume" in t || "unmute" in t || "start" in t -> setAlerts(true)
-            "help" in t -> say(HELP)
-            else -> say("Sorry, I did not understand. Say help to hear the commands.")
-        }
-    }
-
+    /**
+     * Hardware keys for eyes-free use:
+     * - Volume Down: single press = voice command, double press = pause/resume alerts
+     * - Volume Up: single press = describe scene, double press = read text
+     */
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {   // hands-free trigger for voice commands
-            if (event?.repeatCount == 0) listen()
-            return true
+        if (event?.repeatCount != 0) {
+            if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) return true
+            return super.onKeyDown(keyCode, event)
+        }
+        val now = System.currentTimeMillis()
+        when (keyCode) {
+            KeyEvent.KEYCODE_VOLUME_DOWN -> {
+                service?.stopIntroIfPlaying()
+                if (now - lastVolDownMs < DOUBLE_KEY_MS) {
+                    pendingVolDown?.let { main.removeCallbacks(it) }
+                    pendingVolDown = null
+                    lastVolDownMs = 0L
+                    service?.performAction(GestureAction.TOGGLE_ALERTS)
+                } else {
+                    lastVolDownMs = now
+                    val r = Runnable {
+                        pendingVolDown = null
+                        service?.performAction(GestureAction.LISTEN)
+                    }
+                    pendingVolDown = r
+                    main.postDelayed(r, DOUBLE_KEY_MS)
+                }
+                return true
+            }
+            KeyEvent.KEYCODE_VOLUME_UP -> {
+                service?.stopIntroIfPlaying()
+                if (now - lastVolUpMs < DOUBLE_KEY_MS) {
+                    pendingVolUp?.let { main.removeCallbacks(it) }
+                    pendingVolUp = null
+                    lastVolUpMs = 0L
+                    service?.performAction(GestureAction.READ_TEXT)
+                } else {
+                    lastVolUpMs = now
+                    val r = Runnable {
+                        pendingVolUp = null
+                        service?.performAction(GestureAction.DESCRIBE)
+                    }
+                    pendingVolUp = r
+                    main.postDelayed(r, DOUBLE_KEY_MS)
+                }
+                return true
+            }
         }
         return super.onKeyDown(keyCode, event)
     }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        if (::analysisExecutor.isInitialized) analysisExecutor.shutdown()
-        if (::bgExecutor.isInitialized) bgExecutor.shutdown()
-        detector?.close()
-        if (::voice.isInitialized) voice.destroy()
-        if (::speaker.isInitialized) speaker.shutdown()
-    }
-
     companion object {
-        const val HELP = "Press the big button or hold volume down, then say a command. " +
-            "Say describe, read text, who is this, remember face, remember this face as and a name, " +
-            "forget and a name, pause alerts, or resume alerts."
+        private const val DOUBLE_KEY_MS = 320L
     }
 }

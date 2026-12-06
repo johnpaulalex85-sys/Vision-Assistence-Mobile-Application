@@ -19,11 +19,11 @@ import kotlin.math.min
 import kotlin.math.sqrt
 
 data class FaceResult(val name: String?, val zone: String, val score: Float)
+data class RegisterResult(val message: String, val success: Boolean)
 
 /**
  * ML Kit finds faces; an optional MobileFaceNet-style TFLite model (assets/mobilefacenet.tflite,
  * 112x112x3 float input, one embedding vector out) recognises them. Embeddings are stored on the phone.
- * Without the model file, `available` is false and recognition is disabled.
  */
 class FaceRecognizer(context: Context, private val executor: Executor) {
     private val detector = FaceDetection.getClient(
@@ -39,7 +39,7 @@ class FaceRecognizer(context: Context, private val executor: Executor) {
     private val file = File(context.filesDir, "faces.json")
 
     val available: Boolean get() = interpreter != null
-    var threshold = 0.60f          // cosine similarity; raise if strangers are matched, lower if friends are missed
+    var threshold = 0.60f
 
     init {
         try {
@@ -49,7 +49,9 @@ class FaceRecognizer(context: Context, private val executor: Executor) {
             inSize = it.getInputTensor(0).shape()[1]
             outDim = it.getOutputTensor(0).shape()[1]
             interpreter = it
-        } catch (e: Exception) { interpreter = null }
+        } catch (_: Exception) {
+            interpreter = null
+        }
         load()
     }
 
@@ -63,7 +65,7 @@ class FaceRecognizer(context: Context, private val executor: Executor) {
     fun identify(frame: Bitmap, cb: (List<FaceResult>) -> Unit) {
         detectFaces(frame) { rects ->
             val results = rects.map { r ->
-                val cx = (r.centerX().toFloat() / frame.width)
+                val cx = r.centerX().toFloat() / frame.width
                 val zone = if (cx < 0.32f) "left" else if (cx > 0.68f) "right" else "ahead"
                 val (name, score) = match(embed(crop(frame, r)))
                 FaceResult(name, zone, score)
@@ -72,19 +74,46 @@ class FaceRecognizer(context: Context, private val executor: Executor) {
         }
     }
 
-    fun register(name: String, frame: Bitmap, cb: (String) -> Unit) {
+    fun register(
+        name: String,
+        frame: Bitmap,
+        onFramingOk: (() -> Unit)? = null,
+        cb: (RegisterResult) -> Unit
+    ) {
         detectFaces(frame) { rects ->
-            if (rects.isEmpty()) { cb("I could not see a face. Point the camera at the person and try again."); return@detectFaces }
+            if (rects.isEmpty()) {
+                cb(RegisterResult("I could not see a face. Hold the phone at eye level and point toward the person.", false))
+                return@detectFaces
+            }
             val r = rects.maxByOrNull { it.width() * it.height() }!!
+            val widthRatio = r.width().toFloat() / frame.width.coerceAtLeast(1)
+            val cx = r.centerX().toFloat() / frame.width.coerceAtLeast(1)
+            when {
+                widthRatio < 0.11f -> {
+                    cb(RegisterResult("Face is too far away. Move closer and try again.", false))
+                    return@detectFaces
+                }
+                cx < 0.22f -> {
+                    cb(RegisterResult("Face is near the left edge. Turn slightly left and try again.", false))
+                    return@detectFaces
+                }
+                cx > 0.78f -> {
+                    cb(RegisterResult("Face is near the right edge. Turn slightly right and try again.", false))
+                    return@detectFaces
+                }
+            }
+
+            onFramingOk?.invoke()
             val emb = embed(crop(frame, r))
-            synchronized(store) {
+            val savedName = synchronized(store) {
                 val key = store.keys.firstOrNull { it.equals(name, ignoreCase = true) } ?: name
                 val list = store.getOrPut(key) { mutableListOf() }
                 list.add(emb)
                 if (list.size > 5) list.removeAt(0)
                 save()
+                key
             }
-            cb("Remembered $name")
+            cb(RegisterResult("Face saved as $savedName.", true))
         }
     }
 
@@ -106,6 +135,7 @@ class FaceRecognizer(context: Context, private val executor: Executor) {
         val scaled = Bitmap.createScaledBitmap(face, inSize, inSize, true)
         val px = IntArray(inSize * inSize)
         scaled.getPixels(px, 0, inSize, 0, 0, inSize, inSize)
+        if (scaled !== face) scaled.recycle()
         val buf = ByteBuffer.allocateDirect(4 * inSize * inSize * 3).order(ByteOrder.nativeOrder())
         for (p in px) {
             buf.putFloat((((p shr 16) and 0xFF) - 127.5f) / 128f)
@@ -154,6 +184,6 @@ class FaceRecognizer(context: Context, private val executor: Executor) {
                     FloatArray(a.length()) { j -> a.getDouble(j).toFloat() }
                 }
             }
-        } catch (e: Exception) { /* corrupt file: start empty */ }
+        } catch (_: Exception) { /* corrupt file: start empty */ }
     }
 }
