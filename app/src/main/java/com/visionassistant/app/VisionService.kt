@@ -34,6 +34,12 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
 import com.visionassistant.app.detection.StairTemporalTracker
 import com.visionassistant.app.detection.YoloWorldDetector
+import com.visionassistant.stairs.ClipResult
+import com.visionassistant.stairs.ClipSceneClassifier
+import com.visionassistant.stairs.StairDirection
+import com.visionassistant.stairs.StairFusion
+import com.visionassistant.stairs.StairVerdict
+import com.visionassistant.stairs.StairsDetector
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -66,11 +72,15 @@ class VisionService : Service(), LifecycleOwner {
     private val main = Handler(Looper.getMainLooper())
     private lateinit var analysisExecutor: ExecutorService
     private lateinit var hazardExecutor: ExecutorService
+    private lateinit var clipExecutor: ExecutorService
     private lateinit var bgExecutor: ExecutorService
 
     private var detector: YoloWorldDetector? = null
     private var hazardDetector: HazardDetector? = null
+    private var stairsDetector: StairsDetector? = null
+    private var clipClassifier: ClipSceneClassifier? = null
     private val stairTracker = StairTemporalTracker()
+    private val stairFusion = StairFusion()
     private val walls = WallDetector()
     private val engine = HazardEngine()
     private lateinit var speaker: Speaker
@@ -97,7 +107,10 @@ class VisionService : Service(), LifecycleOwner {
     @Volatile private var latestCustomHazards: List<Detection> = emptyList()
     @Volatile private var latestWall: WallResult? = null
     @Volatile private var latestWallDanger: DangerLevel = DangerLevel.NONE
+    @Volatile private var lastClipResult: ClipResult? = null
     private val hazardBusy = AtomicBoolean(false)
+    private val clipBusy = AtomicBoolean(false)
+    private val clipClosing = AtomicBoolean(false)
     @Volatile var alertsOn: Boolean = true
         private set
     @Volatile var practiceMode: Boolean = false
@@ -155,6 +168,12 @@ class VisionService : Service(), LifecycleOwner {
                 r.run()
             }, "HazardDetectorThread").apply { priority = Thread.MIN_PRIORITY + 1 }
         }
+        clipExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                r.run()
+            }, "ClipSceneThread").apply { priority = Thread.MIN_PRIORITY + 1 }
+        }
         bgExecutor = Executors.newSingleThreadExecutor()
         speaker = Speaker(this)
         feedback = FeedbackEngine(this)
@@ -207,6 +226,12 @@ class VisionService : Service(), LifecycleOwner {
 
         detector = try { YoloWorldDetector(this).takeIf { it.available } } catch (_: Throwable) { null }
         hazardDetector = HazardDetector(this)
+        stairsDetector = StairsDetector.create(this)
+        clipExecutor.execute {
+            if (!clipClosing.get()) {
+                clipClassifier = ClipSceneClassifier.create(this)
+            }
+        }
         createNotificationChannel()
 
         lifecycleRegistry.currentState = Lifecycle.State.STARTED
@@ -402,7 +427,41 @@ class VisionService : Service(), LifecycleOwner {
 
             val rawAll = det.detect(frame)
             val (rawWorldStairs, cocoDets) = rawAll.partition { HazardEngine.isStairLabel(it.label) }
-            val worldStairs = stairTracker.update(rawWorldStairs)
+            val tfliteStairs = stairsDetector?.detect(frame).orEmpty().map { s ->
+                Detection(
+                    label = s.label,
+                    score = s.score,
+                    x1 = s.box.left.coerceIn(0f, 1f),
+                    y1 = s.box.top.coerceIn(0f, 1f),
+                    x2 = s.box.right.coerceIn(0f, 1f),
+                    y2 = s.box.bottom.coerceIn(0f, 1f)
+                )
+            }
+            val yoloStairScore = maxOf(
+                rawWorldStairs.maxOfOrNull { it.score } ?: 0f,
+                tfliteStairs.maxOfOrNull { it.score } ?: 0f
+            )
+            val clip = clipClassifier
+            if (clip != null && frameIndex % 3 == 0 && !clipClosing.get() && !clipBusy.getAndSet(true)) {
+                clipExecutor.execute {
+                    try {
+                        if (!clipClosing.get()) {
+                            lastClipResult = clip.classify(frame)
+                        }
+                    } finally {
+                        clipBusy.set(false)
+                    }
+                }
+            }
+            val stairVerdict = stairFusion.update(yoloStairScore, lastClipResult)
+
+            val trackedWorldStairs = stairTracker.update(rawWorldStairs)
+            val worldStairs = if (stairVerdict.stairs && stairVerdict.direction != StairDirection.UNKNOWN) {
+                val dirLabel = if (stairVerdict.direction == StairDirection.DOWN) "stairs_down" else "stairs_up"
+                trackedWorldStairs.map { d -> if (d.label == "stairs") d.copy(label = dirLabel) else d }
+            } else {
+                trackedWorldStairs
+            }
             // Dispatch optional HazardDetector on its lower-priority thread according to speed gate stride.
             val hd = hazardDetector
             if (hd != null && hd.shouldRunOnFrame(frameIndex, fps) && !hazardBusy.getAndSet(true)) {
@@ -420,7 +479,8 @@ class VisionService : Service(), LifecycleOwner {
             } else {
                 latestCustomHazards
             }
-            val mergedCustomHazards = mergeCustomHazards(customHazards, worldStairs)
+            val baseCustomHazards = mergeCustomHazards(customHazards, tfliteStairs)
+            val mergedCustomHazards = mergeCustomHazards(baseCustomHazards, worldStairs)
             val filteredCoco = engine.suppressCocoFalseBenchForStairs(cocoDets, mergedCustomHazards)
             val allDets = if (mergedCustomHazards.isEmpty()) filteredCoco else filteredCoco + mergedCustomHazards
             val wall = if (frameIndex % 3 == 1 || latestWall == null) {
@@ -437,7 +497,13 @@ class VisionService : Service(), LifecycleOwner {
             handleLightingAndSafety(luma, now)
             processActiveToolFrame(frame, now)
 
-            val alert = engine.evaluate(allDets, now) ?: wall?.let { engine.evaluateWall(it, now) }
+            val alert = engine.evaluate(allDets, now)
+                ?: (if (stairVerdict.stairs && mergedCustomHazards.none { HazardEngine.isStairLabel(it.label) }) {
+                    engine.evaluateStairVerdict(stairVerdict, now)
+                } else {
+                    null
+                })
+                ?: wall?.let { engine.evaluateWall(it, now) }
             if (introPlaying) {
                 if (alert != null && alert.isCustomHazard && alert.urgent) {
                     stopIntroIfPlaying()
@@ -687,11 +753,15 @@ class VisionService : Service(), LifecycleOwner {
 
     fun checkCustomHazard(filterLabels: Set<String>) {
         val hd = hazardDetector
+        val sd = stairsDetector
         val det = detector
+        val clip = clipClassifier
         val wantsStairs = filterLabels.any { HazardEngine.isStairLabel(it) }
         val hdAvailable = hd != null && hd.available
+        val sdAvailable = wantsStairs && sd != null
         val worldAvailable = wantsStairs && det != null && det.available
-        if (!hdAvailable && !worldAvailable) {
+        val clipAvailable = wantsStairs && clip != null
+        if (!hdAvailable && !sdAvailable && !worldAvailable && !clipAvailable) {
             feedback.playError()
             say("Hazard detection is unavailable because the hazards model is missing.") { maybeContinueListening() }
             return
@@ -699,15 +769,53 @@ class VisionService : Service(), LifecycleOwner {
         val frame = latestFrame ?: return say(getString(R.string.tool_camera_not_ready)) { maybeContinueListening() }
         hazardExecutor.execute {
             val hdMatches = if (hdAvailable) hd!!.detectSingleFrame(frame, filterLabels) else emptyList()
+            val sdMatches = if (sdAvailable) {
+                sd!!.detect(frame).map { s ->
+                    Detection(
+                        label = s.label,
+                        score = s.score,
+                        x1 = s.box.left.coerceIn(0f, 1f),
+                        y1 = s.box.top.coerceIn(0f, 1f),
+                        x2 = s.box.right.coerceIn(0f, 1f),
+                        y2 = s.box.bottom.coerceIn(0f, 1f)
+                    )
+                }.filter { it.label in filterLabels }
+            } else {
+                emptyList()
+            }
             val worldMatches = if (worldAvailable) {
                 det!!.detect(frame).filter { HazardEngine.isStairLabel(it.label) }
             } else {
                 emptyList()
             }
-            val matches = mergeCustomHazards(hdMatches, worldMatches)
+            val clipRes = if (clipAvailable) clip!!.classify(frame) else null
+            val clipDirLabel = when {
+                clipRes == null -> null
+                clipRes.down > clipRes.up * 1.5f -> "stairs_down"
+                clipRes.up > clipRes.down * 1.5f -> "stairs_up"
+                else -> null
+            }
+            val rawMatches = mergeCustomHazards(mergeCustomHazards(hdMatches, sdMatches), worldMatches)
+            val matches = if (clipDirLabel != null) {
+                rawMatches.map { d -> if (d.label == "stairs") d.copy(label = clipDirLabel) else d }
+            } else {
+                rawMatches
+            }
             if (matches.isEmpty()) {
-                feedback.playSuccess()
-                say("I don't see any.") { maybeContinueListening() }
+                val clipSaysStairs = clipRes != null && clipRes.stairs >= 0.55f
+                if (clipSaysStairs) {
+                    val label = clipDirLabel ?: "stairs"
+                    val msg = when (label) {
+                        "stairs_down" -> "I think there are stairs going down ahead."
+                        "stairs_up" -> "I think there are stairs going up ahead."
+                        else -> "I think there are stairs ahead."
+                    }
+                    feedback.playCustomHazardCue(label, "ahead", urgent = label == "stairs_down")
+                    say(msg) { maybeContinueListening() }
+                } else {
+                    feedback.playSuccess()
+                    say("I don't see any.") { maybeContinueListening() }
+                }
             } else {
                 val top = matches.maxByOrNull { it.y2 }!!
                 val cx = (top.x1 + top.x2) / 2f
@@ -1045,11 +1153,20 @@ class VisionService : Service(), LifecycleOwner {
         motion?.stop()
         mediaButtons?.release()
         wakeLock?.let { if (it.isHeld) it.release() }
+        clipClosing.set(true)
         if (::analysisExecutor.isInitialized) analysisExecutor.shutdown()
         if (::hazardExecutor.isInitialized) hazardExecutor.shutdown()
+        if (::clipExecutor.isInitialized) {
+            clipExecutor.execute {
+                clipClassifier?.close()
+                clipClassifier = null
+            }
+            clipExecutor.shutdown()
+        }
         if (::bgExecutor.isInitialized) bgExecutor.shutdown()
         detector?.close()
         hazardDetector?.close()
+        stairsDetector?.close()
         if (::barcodeReader.isInitialized) barcodeReader.close()
         if (::currencyRecognizer.isInitialized) currencyRecognizer.close()
         if (::voice.isInitialized) voice.destroy()

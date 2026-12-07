@@ -3,6 +3,10 @@ package com.visionassistant.app
 import com.visionassistant.app.detection.LetterboxTransform
 import com.visionassistant.app.detection.StairTemporalTracker
 import com.visionassistant.app.detection.YoloWorldParser
+import com.visionassistant.stairs.ClipResult
+import com.visionassistant.stairs.StairDirection
+import com.visionassistant.stairs.StairFusion
+import com.visionassistant.stairs.StairVerdict
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -180,5 +184,29 @@ class RegressionAndYoloWorldTest {
         val tracker2 = StairTemporalTracker(entryConf = 0.28f)
         val veryClose = Detection("stairs", 0.50f, 0.2f, 0.5f, 0.8f, 0.90f)
         assertEquals(1, tracker2.update(listOf(veryClose)).size)
+    }
+
+    @Test
+    fun stairFusionCombinesYoloAndClipWithTemporalAndDirectionVoting() {
+        val fusion = StairFusion()
+        val downClip = ClipResult(up = 0.10f, down = 0.65f)
+
+        // Requires 3 of 5 frames before confirming
+        assertFalse(fusion.update(0.25f, downClip).stairs)
+        assertFalse(fusion.update(0.25f, downClip).stairs)
+        val third = fusion.update(0.25f, downClip)
+        assertTrue(third.stairs)
+        assertEquals(StairDirection.DOWN, third.direction)
+        assertTrue(third.message.contains("down", ignoreCase = true))
+
+        // HazardEngine evaluates confirmed StairVerdict and enforces cooldown
+        val engine = HazardEngine()
+        val alert = engine.evaluateStairVerdict(third, nowMs = 5_000L)
+        assertNotNull(alert)
+        assertTrue(alert!!.urgent)
+        assertTrue(alert.isStair)
+        assertTrue(alert.isCustomHazard)
+        assertEquals("stairs_down", alert.label)
+        assertNull(engine.evaluateStairVerdict(third, nowMs = 5_500L))
     }
 }

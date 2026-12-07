@@ -1,5 +1,8 @@
 package com.visionassistant.app
 
+import com.visionassistant.stairs.StairDirection
+import com.visionassistant.stairs.StairVerdict
+
 data class Alert(
     val message: String,
     val urgent: Boolean,
@@ -243,6 +246,30 @@ class HazardEngine(
             "ahead",
             isStair = false,
             label = "wall"
+        )
+    }
+
+    fun evaluateStairVerdict(verdict: StairVerdict, nowMs: Long): Alert? {
+        if (!verdict.stairs) return null
+        val label = when (verdict.direction) {
+            StairDirection.DOWN -> "stairs_down"
+            StairDirection.UP -> "stairs_up"
+            StairDirection.UNKNOWN -> "stairs"
+        }
+        val urgent = verdict.direction == StairDirection.DOWN
+        val wait = if (urgent) urgentCooldownMs else cooldownMs
+        val key = "${label}ahead"
+        val anyStairRecent = listOf("stairs_downahead", "stairs_upahead", "stairsahead")
+            .any { nowMs - (lastSpoken[it] ?: 0L) < wait }
+        if (anyStairRecent) return null
+        lastSpoken[key] = nowMs
+        return Alert(
+            message = verdict.message,
+            urgent = urgent,
+            zone = "ahead",
+            isStair = true,
+            label = label,
+            isCustomHazard = true
         )
     }
 

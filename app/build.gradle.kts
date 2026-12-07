@@ -19,7 +19,7 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    androidResources { noCompress += listOf("tflite", "onnx") }
+    androidResources { noCompress += listOf("tflite", "onnx", "bin") }
 }
 
 dependencies {
