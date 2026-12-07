@@ -4,7 +4,7 @@ Everything runs on the phone. No server, no internet needed.
 
 | Feature | How |
 |---|---|
-| Obstacle detection + spoken/vibration alerts | YOLOv8n (TFLite) + corridor/cooldown logic ported from the backend |
+| Obstacle + stair detection + spoken/vibration alerts | YOLO-World (ONNX Runtime, 80 COCO + stairs) + corridor/cooldown logic |
 | Wall detection | Smooth-surface detector ported from `wall_service.py` (plain Kotlin) |
 | Read text | ML Kit text recognition (bundled, offline) |
 | Describe surroundings | Template sentence built from detections + wall |
@@ -13,10 +13,11 @@ Everything runs on the phone. No server, no internet needed.
 | Accessibility | Large buttons, TalkBack labels, haptic buzz on urgent hazards, screen stays on |
 
 ## 1. Model files (put in app/src/main/assets/)
-1. **yolov8n.tflite** (required):
-       pip install ultralytics
-       yolo export model=yolov8n.pt format=tflite imgsz=320
-   then copy `yolov8n_saved_model/yolov8n_float32.tflite` and rename it `yolov8n.tflite`.
+1. **yolo_world.onnx + yolo_world_labels.txt** (required):
+       cd tools/yolo_world_model
+       pip install -r requirements.txt
+       python export_yolo_world.py --imgsz 320
+   which writes `app/src/main/assets/yolo_world.onnx` and `app/src/main/assets/yolo_world_labels.txt` (80 COCO classes + stairs).
 2. **mobilefacenet.tflite** (optional - only for face recognition): a MobileFaceNet model with
    112x112x3 float input and one embedding vector as output (e.g. 128 or 192 values). The code reads
    the sizes from the model. Without the file everything else still works, and face commands say the model is missing.

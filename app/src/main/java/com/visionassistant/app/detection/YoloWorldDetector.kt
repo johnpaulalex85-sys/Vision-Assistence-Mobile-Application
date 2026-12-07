@@ -11,28 +11,35 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.util.Log
+import com.visionassistant.app.Detection
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.Collections
 
-data class StairDetectorConfig(
-    val modelAsset: String = "stairs_world.onnx",
-    val labelsAsset: String = "stairs_world_labels.txt",
+data class YoloWorldConfig(
+    val modelAsset: String = "yolo_world.onnx",
+    val labelsAsset: String = "yolo_world_labels.txt",
     val inputSize: Int = 320,
-    val confThreshold: Float = 0.30f,
+    val defaultConfThreshold: Float = 0.35f,
+    val perClassThresholds: Map<String, Float> = mapOf(
+        "stairs" to 0.28f,
+        "stairs_up" to 0.28f,
+        "stairs_down" to 0.28f
+    ),
     val iouThreshold: Float = 0.45f,
-    val numThreads: Int = 2
+    val numThreads: Int = 4,
+    val classAgnosticNms: Boolean = true
 )
 
 /**
- * Independent ONNX Runtime YOLO-World stair detector.
- * Completely isolated from TFLite models and Detector.kt; failures disable only stair detection.
+ * Primary YOLO-World ONNX detector handling both everyday COCO objects and stairs
+ * in a single inference pass using ONNX Runtime.
  */
-class StairDetector(
+class YoloWorldDetector(
     context: Context,
-    val config: StairDetectorConfig = StairDetectorConfig()
+    val config: YoloWorldConfig = YoloWorldConfig()
 ) {
     private val appContext = context.applicationContext
     private var env: OrtEnvironment? = null
@@ -51,16 +58,16 @@ class StairDetector(
     private var inputBuffer: FloatBuffer? = null
     private var inputShape: LongArray = longArrayOf(1L, 3L, size.toLong(), size.toLong())
 
+    var confThreshold: Float = config.defaultConfThreshold
+    var iouThreshold: Float = config.iouThreshold
+    val delegateName: String = "YOLO-World"
+
     @Volatile
     var available: Boolean = false
         private set
 
     @Volatile
     var initError: String? = null
-        private set
-
-    @Volatile
-    var inferenceFailures: Int = 0
         private set
 
     init {
@@ -73,13 +80,13 @@ class StairDetector(
                 lines.map { it.trim() }.filter { it.isNotEmpty() }.toList()
             }
             if (loadedLabels.isEmpty()) {
-                initError = "Empty stair labels asset: ${config.labelsAsset}"
+                initError = "Empty YOLO-World labels asset: ${config.labelsAsset}"
                 Log.w(TAG, initError!!)
                 return
             }
             if (!assetExists(config.modelAsset)) {
-                initError = "Optional stair model asset not found: ${config.modelAsset}"
-                Log.i(TAG, initError!!)
+                initError = "YOLO-World model asset not found: ${config.modelAsset}"
+                Log.e(TAG, initError!!)
                 return
             }
 
@@ -114,11 +121,11 @@ class StairDetector(
                 .asFloatBuffer()
 
             available = true
-            Log.i(TAG, "YOLO-World stair detector ready (${config.modelAsset}, ${size}x$size, labels=${prompts.size})")
+            Log.i(TAG, "YOLO-World detector ready (${config.modelAsset}, ${size}x$size, classes=${prompts.size})")
         } catch (t: Throwable) {
             available = false
             initError = "${t.javaClass.simpleName}: ${t.message}"
-            Log.w(TAG, "Failed to initialize YOLO-World stair detector; disabling safely: $initError")
+            Log.e(TAG, "Failed to initialize YOLO-World detector: $initError")
             closeResourcesOnly()
         }
     }
@@ -130,7 +137,7 @@ class StairDetector(
     }
 
     private fun cacheAssetToDisk(assetName: String): File {
-        val dir = File(appContext.noBackupFilesDir, "stairs_world_cache").apply { mkdirs() }
+        val dir = File(appContext.noBackupFilesDir, "yolo_world_cache").apply { mkdirs() }
         val target = File(dir, assetName)
         val assetLen = try {
             appContext.assets.openFd(assetName).use { it.declaredLength }
@@ -153,7 +160,10 @@ class StairDetector(
     }
 
     @Synchronized
-    fun detect(frame: Bitmap, confOverride: Float = config.confThreshold): List<StairDetectionResult> {
+    fun detect(
+        frame: Bitmap,
+        perClassOverride: Map<String, Float>? = null
+    ): List<Detection> {
         if (closed || !available) return emptyList()
         val ortEnv = env ?: return emptyList()
         val ortSession = session ?: return emptyList()
@@ -167,13 +177,11 @@ class StairDetector(
             val transform = LetterboxTransform.compute(frameW, frameH, size)
 
             canvas.drawColor(LETTERBOX_COLOR)
-            val newW = frameW * transform.scale
-            val newH = frameH * transform.scale
             dstRect.set(
                 transform.padX,
                 transform.padY,
-                transform.padX + newW,
-                transform.padY + newH
+                transform.padX + frameW * transform.scale,
+                transform.padY + frameH * transform.scale
             )
             canvas.drawBitmap(frame, null, dstRect, drawPaint)
 
@@ -197,8 +205,7 @@ class StairDetector(
                 inputTensor = OnnxTensor.createTensor(ortEnv, buf, inputShape)
                 result = ortSession.run(Collections.singletonMap(inputName, inputTensor))
                 val outVal = result[0] as? OnnxTensor ?: return emptyList()
-                val outInfo = outVal.info
-                val outShape = outInfo.shape
+                val outShape = outVal.info.shape
                 if (outShape.size < 3) return emptyList()
                 val dim1 = outShape[1].toInt()
                 val dim2 = outShape[2].toInt()
@@ -206,26 +213,25 @@ class StairDetector(
                 val flat = FloatArray(outBuf.remaining())
                 outBuf.get(flat)
 
-                StairOutputParser.parse(
+                YoloWorldParser.parse(
                     flatOutput = flat,
                     dim1 = dim1,
                     dim2 = dim2,
                     prompts = prompts,
-                    confThreshold = confOverride,
-                    iouThreshold = config.iouThreshold,
+                    defaultConfThreshold = confThreshold,
+                    perClassThresholds = perClassOverride ?: config.perClassThresholds,
+                    iouThreshold = iouThreshold,
                     transform = transform,
                     frameWidth = frameW,
-                    frameHeight = frameH
+                    frameHeight = frameH,
+                    classAgnosticNms = config.classAgnosticNms
                 )
             } finally {
                 try { result?.close() } catch (_: Throwable) {}
                 try { inputTensor?.close() } catch (_: Throwable) {}
             }
         } catch (t: Throwable) {
-            inferenceFailures++
-            if (inferenceFailures <= 3) {
-                Log.w(TAG, "Stair inference error (#$inferenceFailures): ${t.message}")
-            }
+            Log.w(TAG, "YOLO-World inference error: ${t.message}")
             emptyList()
         }
     }
@@ -249,7 +255,7 @@ class StairDetector(
     }
 
     companion object {
-        private const val TAG = "StairDetector"
+        private const val TAG = "YoloWorldDetector"
         private val LETTERBOX_COLOR = Color.rgb(114, 114, 114)
     }
 }

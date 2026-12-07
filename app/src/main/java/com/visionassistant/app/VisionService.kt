@@ -32,7 +32,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
-import com.visionassistant.app.detection.StairDetectionManager
+import com.visionassistant.app.detection.StairTemporalTracker
+import com.visionassistant.app.detection.YoloWorldDetector
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -67,9 +68,9 @@ class VisionService : Service(), LifecycleOwner {
     private lateinit var hazardExecutor: ExecutorService
     private lateinit var bgExecutor: ExecutorService
 
-    private var detector: Detector? = null
+    private var detector: YoloWorldDetector? = null
     private var hazardDetector: HazardDetector? = null
-    private var stairManager: StairDetectionManager? = null
+    private val stairTracker = StairTemporalTracker()
     private val walls = WallDetector()
     private val engine = HazardEngine()
     private lateinit var speaker: Speaker
@@ -204,9 +205,8 @@ class VisionService : Service(), LifecycleOwner {
             acquire(60 * 60 * 1000L) // renewed/released on destroy
         }
 
-        detector = try { Detector(this) } catch (_: Exception) { null }
+        detector = try { YoloWorldDetector(this).takeIf { it.available } } catch (_: Throwable) { null }
         hazardDetector = HazardDetector(this)
-        stairManager = StairDetectionManager(this)
         createNotificationChannel()
 
         lifecycleRegistry.currentState = Lifecycle.State.STARTED
@@ -287,7 +287,7 @@ class VisionService : Service(), LifecycleOwner {
         launchIntroStarted = true
 
         if (detector == null) {
-            lastStatus = "Model missing: put yolov8n.tflite in app/src/main/assets"
+            lastStatus = "Model missing: put yolo_world.onnx in app/src/main/assets"
             feedback.playError()
             say("The detection model is missing.")
             return
@@ -400,7 +400,9 @@ class VisionService : Service(), LifecycleOwner {
             val luma = walls.estimateLuma(frame)
             latestLuma = luma
 
-            val dets = det.detect(frame)
+            val rawAll = det.detect(frame)
+            val (rawWorldStairs, cocoDets) = rawAll.partition { HazardEngine.isStairLabel(it.label) }
+            val worldStairs = stairTracker.update(rawWorldStairs)
             // Dispatch optional HazardDetector on its lower-priority thread according to speed gate stride.
             val hd = hazardDetector
             if (hd != null && hd.shouldRunOnFrame(frameIndex, fps) && !hazardBusy.getAndSet(true)) {
@@ -418,11 +420,8 @@ class VisionService : Service(), LifecycleOwner {
             } else {
                 latestCustomHazards
             }
-            val sm = stairManager
-            sm?.submitFrame(frame, frameIndex, fps)
-            val worldStairs = sm?.latestDetections.orEmpty()
             val mergedCustomHazards = mergeCustomHazards(customHazards, worldStairs)
-            val filteredCoco = engine.suppressCocoFalseBenchForStairs(dets, mergedCustomHazards)
+            val filteredCoco = engine.suppressCocoFalseBenchForStairs(cocoDets, mergedCustomHazards)
             val allDets = if (mergedCustomHazards.isEmpty()) filteredCoco else filteredCoco + mergedCustomHazards
             val wall = if (frameIndex % 3 == 1 || latestWall == null) {
                 walls.detect(frame, allDets)
@@ -480,10 +479,7 @@ class VisionService : Service(), LifecycleOwner {
             val objWord = if (flaggedDets.size == 1) "object" else "objects"
             val nearPart = if (nearCount > 0) ", $nearCount near" else ""
             val wallPart = if (wallDanger != DangerLevel.NONE) " + wall" else ""
-            val gateNote = listOfNotNull(
-                hd?.metricsNote?.takeIf { it.isNotBlank() },
-                sm?.statusNote?.takeIf { it.isNotBlank() }
-            ).joinToString(" | ")
+            val gateNote = hd?.metricsNote.orEmpty()
             val gatePart = if (gateNote.isNotBlank()) " | $gateNote" else ""
             lastStatus = "$modeTag${flaggedDets.size} $objWord$nearPart$wallPart | ${"%.1f".format(fps)} FPS (${det.delegateName})$gatePart"
             emitUi(flaggedDets, wallDanger, frame.width, frame.height)
@@ -678,10 +674,6 @@ class VisionService : Service(), LifecycleOwner {
         say(text) { maybeContinueListening() }
     }
 
-    fun setStairDetectionEnabled(enabled: Boolean) {
-        stairManager?.enabled = enabled
-    }
-
     private fun mergeCustomHazards(existingCustom: List<Detection>, worldStairs: List<Detection>): List<Detection> {
         if (worldStairs.isEmpty()) return existingCustom
         if (existingCustom.isEmpty()) return worldStairs
@@ -695,11 +687,11 @@ class VisionService : Service(), LifecycleOwner {
 
     fun checkCustomHazard(filterLabels: Set<String>) {
         val hd = hazardDetector
-        val sm = stairManager
+        val det = detector
         val wantsStairs = filterLabels.any { HazardEngine.isStairLabel(it) }
         val hdAvailable = hd != null && hd.available
-        val smAvailable = wantsStairs && sm != null && sm.available && sm.enabled
-        if (!hdAvailable && !smAvailable) {
+        val worldAvailable = wantsStairs && det != null && det.available
+        if (!hdAvailable && !worldAvailable) {
             feedback.playError()
             say("Hazard detection is unavailable because the hazards model is missing.") { maybeContinueListening() }
             return
@@ -707,8 +699,12 @@ class VisionService : Service(), LifecycleOwner {
         val frame = latestFrame ?: return say(getString(R.string.tool_camera_not_ready)) { maybeContinueListening() }
         hazardExecutor.execute {
             val hdMatches = if (hdAvailable) hd!!.detectSingleFrame(frame, filterLabels) else emptyList()
-            val smMatches = if (smAvailable) sm!!.detectSingleFrame(frame) else emptyList()
-            val matches = mergeCustomHazards(hdMatches, smMatches)
+            val worldMatches = if (worldAvailable) {
+                det!!.detect(frame).filter { HazardEngine.isStairLabel(it.label) }
+            } else {
+                emptyList()
+            }
+            val matches = mergeCustomHazards(hdMatches, worldMatches)
             if (matches.isEmpty()) {
                 feedback.playSuccess()
                 say("I don't see any.") { maybeContinueListening() }
@@ -1054,7 +1050,6 @@ class VisionService : Service(), LifecycleOwner {
         if (::bgExecutor.isInitialized) bgExecutor.shutdown()
         detector?.close()
         hazardDetector?.close()
-        stairManager?.close()
         if (::barcodeReader.isInitialized) barcodeReader.close()
         if (::currencyRecognizer.isInitialized) currencyRecognizer.close()
         if (::voice.isInitialized) voice.destroy()

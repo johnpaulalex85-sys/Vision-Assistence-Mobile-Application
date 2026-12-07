@@ -1,10 +1,8 @@
 package com.visionassistant.app
 
 import com.visionassistant.app.detection.LetterboxTransform
-import com.visionassistant.app.detection.StairDetectionResult
-import com.visionassistant.app.detection.StairDirection
-import com.visionassistant.app.detection.StairOutputParser
 import com.visionassistant.app.detection.StairTemporalTracker
+import com.visionassistant.app.detection.YoloWorldParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -12,7 +10,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class RegressionAndStairDetectionTest {
+class RegressionAndYoloWorldTest {
 
     @Test
     fun commandParserPreservesAllExistingIntents() {
@@ -80,7 +78,6 @@ class RegressionAndStairDetectionTest {
         assertTrue(stairAlert.isCustomHazard)
         assertEquals("Stop. Stairs ahead.", stairAlert.message)
 
-        // Cooldown suppresses immediate repeat
         assertNull(engine.evaluate(listOf(genericStairs), nowMs = 10_500L))
     }
 
@@ -115,73 +112,73 @@ class RegressionAndStairDetectionTest {
     }
 
     @Test
-    fun stairOutputParserUnpadsLetterboxAndDeduplicates() {
-        val prompts = listOf("staircase", "stairs", "steps", "flight of stairs")
-        // 360x480 upright portrait frame letterboxed into 320x320:
-        // scale = 320/480 = 0.6667, newW = 240, padX = 40, padY = 0
+    fun yoloWorldParserHandlesCocoObjectsAndStairsWithLetterbox() {
+        val prompts = listOf("person", "chair", "staircase", "stairs", "steps")
         val tf = LetterboxTransform.compute(frameWidth = 360, frameHeight = 480, inputSize = 320)
         assertEquals(40f, tf.padX, 0.5f)
         assertEquals(0f, tf.padY, 0.1f)
 
-        // Channels-first [8, 2]: box 0 has high "stairs" (class 1), box 1 duplicates it slightly lower score
-        val dim1 = 8
-        val dim2 = 2
+        // Channels-first [9, 3]:
+        // Box 0: stair prompt ("stairs", idx 3) at score 0.31 (>= 0.28 stair threshold, < 0.35 default)
+        // Box 1: overlapping "steps" (idx 4) at lower score -> suppressed by NMS
+        // Box 2: "person" (idx 0) on the left at score 0.72
+        val dim1 = 9
+        val dim2 = 3
         val flat = FloatArray(dim1 * dim2)
-        // Box 0: center (160, 240) in 320x320 -> upright x=0.5, y=0.75; size (120, 100) -> w=0.5, h=0.3125
-        flat[0 * dim2 + 0] = 160f
-        flat[1 * dim2 + 0] = 240f
-        flat[2 * dim2 + 0] = 120f
-        flat[3 * dim2 + 0] = 100f
-        flat[(4 + 1) * dim2 + 0] = 0.62f
 
-        // Box 1: nearly identical overlap, class 2 ("steps"), lower score -> should be suppressed by NMS
-        flat[0 * dim2 + 1] = 162f
-        flat[1 * dim2 + 1] = 242f
-        flat[2 * dim2 + 1] = 118f
-        flat[3 * dim2 + 1] = 98f
-        flat[(4 + 2) * dim2 + 1] = 0.45f
+        flat[0 * dim2 + 0] = 160f; flat[1 * dim2 + 0] = 240f; flat[2 * dim2 + 0] = 120f; flat[3 * dim2 + 0] = 100f
+        flat[(4 + 3) * dim2 + 0] = 0.31f
 
-        val parsed = StairOutputParser.parse(
+        flat[0 * dim2 + 1] = 162f; flat[1 * dim2 + 1] = 242f; flat[2 * dim2 + 1] = 118f; flat[3 * dim2 + 1] = 98f
+        flat[(4 + 4) * dim2 + 1] = 0.29f
+
+        flat[0 * dim2 + 2] = 80f; flat[1 * dim2 + 2] = 160f; flat[2 * dim2 + 2] = 60f; flat[3 * dim2 + 2] = 160f
+        flat[(4 + 0) * dim2 + 2] = 0.72f
+
+        val parsed = YoloWorldParser.parse(
             flatOutput = flat,
             dim1 = dim1,
             dim2 = dim2,
             prompts = prompts,
-            confThreshold = 0.30f,
+            defaultConfThreshold = 0.35f,
+            perClassThresholds = mapOf("stairs" to 0.28f),
             iouThreshold = 0.45f,
             transform = tf,
             frameWidth = 360,
             frameHeight = 480
         )
-        assertEquals(1, parsed.size)
-        assertEquals("stairs", parsed[0].label)
-        assertEquals(StairDirection.UNKNOWN, parsed[0].direction)
-        assertEquals(0.25f, parsed[0].x1, 0.02f)
-        assertEquals(0.75f, parsed[0].x2, 0.02f)
-        assertEquals(0.59375f, parsed[0].y1, 0.02f)
-        assertEquals(0.90625f, parsed[0].y2, 0.02f)
+
+        assertEquals(2, parsed.size)
+        val person = parsed.first { it.label == "person" }
+        val stairs = parsed.first { it.label == "stairs" }
+        assertEquals(0.72f, person.score, 0.001f)
+        assertEquals(0.31f, stairs.score, 0.001f)
+        assertEquals(0.25f, stairs.x1, 0.02f)
+        assertEquals(0.75f, stairs.x2, 0.02f)
+        assertEquals(0.59375f, stairs.y1, 0.02f)
+        assertEquals(0.90625f, stairs.y2, 0.02f)
     }
 
     @Test
-    fun stairOutputParserNormalizesDirections() {
-        assertEquals("stairs" to StairDirection.UNKNOWN, StairOutputParser.normalizePromptLabel("staircase"))
-        assertEquals("stairs" to StairDirection.UNKNOWN, StairOutputParser.normalizePromptLabel("flight of stairs"))
-        assertEquals("stairs_up" to StairDirection.UP, StairOutputParser.normalizePromptLabel("stairs going up"))
-        assertEquals("stairs_down" to StairDirection.DOWN, StairOutputParser.normalizePromptLabel("stairs going down"))
+    fun yoloWorldParserNormalizesCocoAndStairLabels() {
+        assertEquals("person", YoloWorldParser.normalizeLabel("person"))
+        assertEquals("dining table", YoloWorldParser.normalizeLabel("dining table"))
+        assertEquals("stairs", YoloWorldParser.normalizeLabel("staircase"))
+        assertEquals("stairs", YoloWorldParser.normalizeLabel("flight of stairs"))
+        assertEquals("stairs_up", YoloWorldParser.normalizeLabel("stairs going up"))
+        assertEquals("stairs_down", YoloWorldParser.normalizeLabel("stairs going down"))
     }
 
     @Test
     fun stairTemporalTrackerConfirmsTwoOfThreeAndFastTracksCloseStairs() {
-        val tracker = StairTemporalTracker(entryConf = 0.30f)
-        val distant = StairDetectionResult("stairs", "stairs", StairDirection.UNKNOWN, 0.45f, 0.3f, 0.3f, 0.6f, 0.5f)
+        val tracker = StairTemporalTracker(entryConf = 0.28f)
+        val distant = Detection("stairs", 0.45f, 0.3f, 0.3f, 0.6f, 0.5f)
 
-        // Frame 1: distant stair -> not confirmed yet
         assertTrue(tracker.update(listOf(distant)).isEmpty())
-        // Frame 2: confirmed on 2nd hit
         assertEquals(1, tracker.update(listOf(distant)).size)
 
-        // Very close stair in lower frame -> fast-tracked on frame 1
-        val tracker2 = StairTemporalTracker(entryConf = 0.30f)
-        val veryClose = StairDetectionResult("stairs", "stairs", StairDirection.UNKNOWN, 0.50f, 0.2f, 0.5f, 0.8f, 0.90f)
+        val tracker2 = StairTemporalTracker(entryConf = 0.28f)
+        val veryClose = Detection("stairs", 0.50f, 0.2f, 0.5f, 0.8f, 0.90f)
         assertEquals(1, tracker2.update(listOf(veryClose)).size)
     }
 }
