@@ -141,7 +141,7 @@ class FeedbackEngine(context: Context) {
     fun playCustomHazardCue(label: String, zone: String, urgent: Boolean) {
         when (label) {
             "stairs_down" -> playStairCue(zone, isDown = true, urgent = urgent)
-            "stairs_up" -> playStairCue(zone, isDown = false, urgent = urgent)
+            "stairs_up", "stairs" -> playStairCue(zone, isDown = false, urgent = urgent)
             "curb" -> {
                 val peak = if (urgent) 255 else 210
                 vibrateWaveform(longArrayOf(0, 55, 45, 95), intArrayOf(0, 185, 0, peak))

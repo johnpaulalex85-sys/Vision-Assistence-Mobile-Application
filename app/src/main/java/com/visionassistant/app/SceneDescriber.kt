@@ -2,7 +2,7 @@ package com.visionassistant.app
 
 /** Template-based scene description listing custom path hazards before other objects. */
 object SceneDescriber {
-    private val PRIORITY_CUSTOM = setOf("stairs_up", "stairs_down", "curb", "pothole")
+    private val PRIORITY_CUSTOM = setOf("stairs", "stairs_up", "stairs_down", "curb", "pothole")
 
     private fun zone(d: Detection): String {
         val cx = (d.x1 + d.x2) / 2f
@@ -32,6 +32,7 @@ object SceneDescriber {
     private fun hazardPhrase(label: String, zonesText: String): String = when (label) {
         "stairs_down" -> "Stairs going down $zonesText"
         "stairs_up" -> "Stairs going up $zonesText"
+        "stairs" -> "Stairs $zonesText"
         "curb" -> "Kerb $zonesText"
         "pothole" -> "Hole in the ground $zonesText"
         else -> "${label.replace('_', ' ')} $zonesText"
@@ -48,6 +49,7 @@ object SceneDescriber {
                 when (label) {
                     "stairs_down" -> "I think there are stairs going down $w."
                     "stairs_up" -> "I think there are stairs going up $w."
+                    "stairs" -> "I think there are stairs $w."
                     "curb" -> "Kerb $w."
                     "pothole" -> "Hole in the ground $w."
                     else -> "${label.replace('_', ' ')} $w."

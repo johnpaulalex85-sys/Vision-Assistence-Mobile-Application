@@ -25,7 +25,7 @@ class HazardEngine(
         "bench", "chair", "couch", "bed", "dining table", "potted plant",
         "dog", "cat", "horse", "fire hydrant", "stop sign", "suitcase", "backpack",
         "tv", "refrigerator", "toilet", "sink", "umbrella",
-        "stairs_up", "stairs_down", "curb", "pothole", "auto_rickshaw"
+        "stairs", "stairs_up", "stairs_down", "curb", "pothole", "auto_rickshaw"
     )
     private val lastSpoken = HashMap<String, Long>()
 
@@ -94,7 +94,7 @@ class HazardEngine(
 
     private fun priorityBonus(label: String): Float = when (label) {
         "stairs_down" -> 40f
-        "stairs_up" -> 35f
+        "stairs_up", "stairs" -> 35f
         "pothole" -> 30f
         "curb" -> 28f
         "auto_rickshaw" -> 8f
@@ -273,6 +273,7 @@ class HazardEngine(
         val msg = when (label) {
             "stairs_down" -> if (urgent) "Stop. Stairs going down $where." else "I think there are stairs going down $where."
             "stairs_up" -> if (urgent) "Stop. Stairs going up $where." else "I think there are stairs going up $where."
+            "stairs" -> if (urgent) "Stop. Stairs $where." else "I think there are stairs $where."
             "curb" -> if (urgent) "Stop. Kerb $where." else "Kerb $where."
             "pothole" -> if (urgent) "Stop. Hole in the ground $where." else "Hole in the ground $where."
             else -> {
@@ -303,9 +304,9 @@ class HazardEngine(
         const val GROUND_VERY_CLOSE_BOTTOM = 0.86f
 
         private val COCO_STAIR_CONFUSIONS = setOf("bench", "chair", "couch")
-        private val CUSTOM_HAZARD_LABELS = setOf("stairs_up", "stairs_down", "curb", "pothole", "auto_rickshaw")
+        private val CUSTOM_HAZARD_LABELS = setOf("stairs", "stairs_up", "stairs_down", "curb", "pothole", "auto_rickshaw")
 
-        fun isStairLabel(label: String): Boolean = label == "stairs_up" || label == "stairs_down"
+        fun isStairLabel(label: String): Boolean = label == "stairs_up" || label == "stairs_down" || label == "stairs"
         fun isCustomHazardLabel(label: String): Boolean = label in CUSTOM_HAZARD_LABELS
     }
 }

@@ -32,6 +32,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.LifecycleRegistry
+import com.visionassistant.app.detection.StairDetectionManager
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -68,6 +69,7 @@ class VisionService : Service(), LifecycleOwner {
 
     private var detector: Detector? = null
     private var hazardDetector: HazardDetector? = null
+    private var stairManager: StairDetectionManager? = null
     private val walls = WallDetector()
     private val engine = HazardEngine()
     private lateinit var speaker: Speaker
@@ -204,6 +206,7 @@ class VisionService : Service(), LifecycleOwner {
 
         detector = try { Detector(this) } catch (_: Exception) { null }
         hazardDetector = HazardDetector(this)
+        stairManager = StairDetectionManager(this)
         createNotificationChannel()
 
         lifecycleRegistry.currentState = Lifecycle.State.STARTED
@@ -415,8 +418,12 @@ class VisionService : Service(), LifecycleOwner {
             } else {
                 latestCustomHazards
             }
-            val filteredCoco = engine.suppressCocoFalseBenchForStairs(dets, customHazards)
-            val allDets = if (customHazards.isEmpty()) filteredCoco else filteredCoco + customHazards
+            val sm = stairManager
+            sm?.submitFrame(frame, frameIndex, fps)
+            val worldStairs = sm?.latestDetections.orEmpty()
+            val mergedCustomHazards = mergeCustomHazards(customHazards, worldStairs)
+            val filteredCoco = engine.suppressCocoFalseBenchForStairs(dets, mergedCustomHazards)
+            val allDets = if (mergedCustomHazards.isEmpty()) filteredCoco else filteredCoco + mergedCustomHazards
             val wall = if (frameIndex % 3 == 1 || latestWall == null) {
                 walls.detect(frame, allDets)
             } else {
@@ -473,7 +480,10 @@ class VisionService : Service(), LifecycleOwner {
             val objWord = if (flaggedDets.size == 1) "object" else "objects"
             val nearPart = if (nearCount > 0) ", $nearCount near" else ""
             val wallPart = if (wallDanger != DangerLevel.NONE) " + wall" else ""
-            val gateNote = hd?.metricsNote.orEmpty()
+            val gateNote = listOfNotNull(
+                hd?.metricsNote?.takeIf { it.isNotBlank() },
+                sm?.statusNote?.takeIf { it.isNotBlank() }
+            ).joinToString(" | ")
             val gatePart = if (gateNote.isNotBlank()) " | $gateNote" else ""
             lastStatus = "$modeTag${flaggedDets.size} $objWord$nearPart$wallPart | ${"%.1f".format(fps)} FPS (${det.delegateName})$gatePart"
             emitUi(flaggedDets, wallDanger, frame.width, frame.height)
@@ -668,16 +678,37 @@ class VisionService : Service(), LifecycleOwner {
         say(text) { maybeContinueListening() }
     }
 
+    fun setStairDetectionEnabled(enabled: Boolean) {
+        stairManager?.enabled = enabled
+    }
+
+    private fun mergeCustomHazards(existingCustom: List<Detection>, worldStairs: List<Detection>): List<Detection> {
+        if (worldStairs.isEmpty()) return existingCustom
+        if (existingCustom.isEmpty()) return worldStairs
+        val existingStairs = existingCustom.filter { HazardEngine.isStairLabel(it.label) }
+        if (existingStairs.isEmpty()) return existingCustom + worldStairs
+        val extra = worldStairs.filter { ws ->
+            existingStairs.none { es -> Detector.iou(es, ws) > 0.25f }
+        }
+        return if (extra.isEmpty()) existingCustom else existingCustom + extra
+    }
+
     fun checkCustomHazard(filterLabels: Set<String>) {
         val hd = hazardDetector
-        if (hd == null || !hd.available) {
+        val sm = stairManager
+        val wantsStairs = filterLabels.any { HazardEngine.isStairLabel(it) }
+        val hdAvailable = hd != null && hd.available
+        val smAvailable = wantsStairs && sm != null && sm.available && sm.enabled
+        if (!hdAvailable && !smAvailable) {
             feedback.playError()
             say("Hazard detection is unavailable because the hazards model is missing.") { maybeContinueListening() }
             return
         }
         val frame = latestFrame ?: return say(getString(R.string.tool_camera_not_ready)) { maybeContinueListening() }
         hazardExecutor.execute {
-            val matches = hd.detectSingleFrame(frame, filterLabels)
+            val hdMatches = if (hdAvailable) hd!!.detectSingleFrame(frame, filterLabels) else emptyList()
+            val smMatches = if (smAvailable) sm!!.detectSingleFrame(frame) else emptyList()
+            val matches = mergeCustomHazards(hdMatches, smMatches)
             if (matches.isEmpty()) {
                 feedback.playSuccess()
                 say("I don't see any.") { maybeContinueListening() }
@@ -997,7 +1028,7 @@ class VisionService : Service(), LifecycleOwner {
                 feedback.playSuccess()
                 say("Short intro turned on.") { maybeContinueListening() }
             }
-            VoiceIntent.CheckStairs -> checkCustomHazard(setOf("stairs_up", "stairs_down"))
+            VoiceIntent.CheckStairs -> checkCustomHazard(setOf("stairs", "stairs_up", "stairs_down"))
             VoiceIntent.CheckCurb -> checkCustomHazard(setOf("curb"))
             VoiceIntent.CheckHole -> checkCustomHazard(setOf("pothole"))
             VoiceIntent.ScanBarcode -> { feedback.playTick(); startBarcodeScan() }
@@ -1023,6 +1054,7 @@ class VisionService : Service(), LifecycleOwner {
         if (::bgExecutor.isInitialized) bgExecutor.shutdown()
         detector?.close()
         hazardDetector?.close()
+        stairManager?.close()
         if (::barcodeReader.isInitialized) barcodeReader.close()
         if (::currencyRecognizer.isInitialized) currencyRecognizer.close()
         if (::voice.isInitialized) voice.destroy()
